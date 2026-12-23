@@ -1,19 +1,23 @@
 name: sync launcher art
 on:
   schedule:
-    - cron: '17 3 * * *'   # every day, 03:17 UTC
-  workflow_dispatch:        # also a "Run workflow" button in the Actions tab
+    - cron: '17 3 * * *'
+  workflow_dispatch:
 permissions:
   contents: write
 jobs:
   sync:
     runs-on: ubuntu-latest
+    timeout-minutes: 340
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
-          node-version: 20
+          node-version: 22
       - run: node scripts/sync-launcher-art.mjs
+        env:
+          GALLERY_TOKEN: ${{ secrets.GALLERY_TOKEN }}
+          GH_TOKEN: ${{ secrets.GALLERY_TOKEN }}
       - name: commit if something changed
         run: |
           git config user.name "launcher-art-bot"
