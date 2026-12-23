@@ -173,12 +173,14 @@ try { versions = JSON.parse(fs.readFileSync(path.join(root, 'versions.json'), 'u
     console.log('made versions.json with the known version dates (edit it any time)')
   } else console.log('no versions.json yet: pictures will have no version')
 }
+const PRELOAD_DAYS = 5 // launcher art goes up a few days before a version: a version starts (from - 5 days)
+const early = d => { const t = new Date(String(d) + 'T00:00:00Z'); t.setUTCDate(t.getUTCDate() - PRELOAD_DAYS); return t.toISOString().slice(0, 10) }
 const versionOf = (rel, date) => {
   const m = rel.match(/(?:^|\/)v?(\d{1,2}\.\d{1,2})(?:\/|$)/)
   if (m) return m[1]
   if (!date) return null
   let found = null
-  for (const x of [...versions].sort((a, b) => String(a.from).localeCompare(String(b.from)))) if (String(x.from) <= date) found = x.v
+  for (const x of [...versions].sort((a, b) => String(a.from).localeCompare(String(b.from)))) if (early(x.from) <= date) found = x.v
   return found
 }
 function makeItem(rel, size, repo, added) {
