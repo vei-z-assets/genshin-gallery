@@ -33,10 +33,87 @@ const GAMES = {
   'petit-planet': { biz: 'hyg' },
 }
 
-const root = process.cwd()
+const run = (cwd, ...a) => execFileSync('git', [...BOT, ...a], { cwd, stdio: 'inherit' })
+const out = (cwd, ...a) => execFileSync('git', [...BOT, ...a], { cwd, encoding: 'utf8', maxBuffer: 1 << 28 })
+// ---------- repos ----------
+const remote = name => (MOCK ? `file://${MOCK}/${name}.git` : (TOKEN ? `https://x-access-token:${TOKEN}@github.com/${ORG}/${name}.git` : `https://github.com/${ORG}/${name}.git`))
+const gh = (...a) => execFileSync('gh', a, { encoding: 'utf8', env: TOKEN ? { ...process.env, GH_TOKEN: TOKEN } : process.env, stdio: ['ignore', 'pipe', 'pipe'] })
+function repoExists(name) {
+  if (MOCK) return fs.existsSync(path.join(MOCK, `${name}.git`))
+  try { gh('api', `repos/${ORG}/${name}`); return true } catch { return false }
+}
+function createRepo(name) {
+  if (!MOCK && !TOKEN && process.env.GITHUB_ACTIONS) throw new Error(`${name} is needed but the secret GALLERY_TOKEN is not set in this repo (Settings > Secrets and variables > Actions)`)
+  console.log(`creating repo ${ORG}/${name} ...`)
+  if (MOCK) {
+    const bare = path.join(MOCK, `${name}.git`)
+    execFileSync('git', ['init', '-q', '--bare', '-b', 'main', bare])
+    execFileSync('git', ['-C', bare, 'config', 'uploadpack.allowFilter', 'true'])
+    const seed = fs.mkdtempSync(path.join(os.tmpdir(), 'seed-'))
+    execFileSync('git', ['init', '-q', '-b', 'main', seed])
+    fs.writeFileSync(path.join(seed, 'README.md'), `# ${name}\n`)
+    run(seed, 'add', '.'); run(seed, 'commit', '-qm', 'init'); run(seed, 'push', '-q', bare, 'main')
+    return
+  }
+  gh('api', '-X', 'POST', `orgs/${ORG}/repos`, '-f', `name=${name}`, '-f', 'visibility=public', '-F', 'auto_init=true', '-f', `description=Launcher art for ${name.replace(/-gallery\d*$/, '')}, made by the sync script`)
+  try { gh('api', '-X', 'POST', `repos/${ORG}/${name}/pages`, '-f', 'source[branch]=main', '-f', 'source[path]=/') } catch (e) { console.log('  (Pages could not be switched on automatically: turn it on in Settings > Pages)') }
+}
 const argv = process.argv.slice(2)
-const ri = argv.indexOf('--repo')
-const hub = (ri >= 0 && argv[ri + 1]) || (process.env.GITHUB_REPOSITORY || '').split('/')[1] || path.basename(root)
+const flag = k => { const i = argv.indexOf(k); return i >= 0 ? argv[i + 1] : '' }
+const WORKFLOW = `name: sync launcher art
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - run: node scripts/sync-launcher-art.mjs
+        env:
+          GALLERY_TOKEN: \${{ secrets.GALLERY_TOKEN }}
+          GH_TOKEN: \${{ secrets.GALLERY_TOKEN }}
+      - name: commit if something changed
+        run: |
+          git config user.name "launcher-art-bot"
+          git config user.email "launcher-art-bot@users.noreply.github.com"
+          git add -A
+          git diff --cached --quiet || (git commit -m "sync launcher art" && git push)
+`
+const GAMEARG = flag('--game')
+const SELF = new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')
+if (GAMEARG === 'all') {
+  // run every game one after another: node scripts/sync-launcher-art.mjs --game all
+  for (const id of Object.keys(GAMES)) {
+    console.log(`\n===== ${id} =====`)
+    try { execFileSync(process.execPath, [SELF, '--game', id], { stdio: 'inherit' }) } catch { console.log(`${id} failed, going on with the next one`) }
+  }
+  process.exit(0)
+}
+if (GAMEARG) {
+  if (!GAMES[GAMEARG]) { console.log(`unknown game "${GAMEARG}". Use one of: ${Object.keys(GAMES).join(', ')}, or all`); process.exit(1) }
+  // make (or find) <game>-gallery next to where we are, with the script + workflow inside, then work in it
+  const name = `${GAMEARG}-gallery`
+  const base = /-gallery\d*$/.test(path.basename(process.cwd())) ? path.dirname(process.cwd()) : process.cwd()
+  const dir = path.join(base, name)
+  if (!repoExists(name)) createRepo(name)
+  if (!fs.existsSync(dir)) execFileSync('git', ['clone', '-q', remote(name), dir], { stdio: 'inherit' })
+  fs.mkdirSync(path.join(dir, 'scripts'), { recursive: true })
+  fs.mkdirSync(path.join(dir, '.github/workflows'), { recursive: true })
+  fs.copyFileSync(SELF, path.join(dir, 'scripts/sync-launcher-art.mjs'))
+  fs.writeFileSync(path.join(dir, '.github/workflows/sync-launcher-art.yml'), WORKFLOW)
+  process.chdir(dir)
+  process.env.SYNC_AUTOPUSH = '1'
+}
+const root = process.cwd()
+const hub = (process.env.GITHUB_REPOSITORY || '').split('/')[1] || path.basename(root)
 const game = hub.replace(/-gallery\d*$/, '')
 const cfg = GAMES[game]
 if (!cfg || /\d$/.test(hub)) { console.log(`"${hub}" is not a hub gallery repo I know. Expected one of: ${Object.keys(GAMES).map(g => g + '-gallery').join(', ')}`); process.exit(1) }
@@ -48,14 +125,39 @@ if (cfg.cloud) sources.push({ dir: 'output/cloud_sg', to: 'cloud' })
 const MEDIA_FILE = /\.(webp|png|jpe?g|gif|avif|webm|mp4)$/i
 const VIDEO_FILE = /\.(webm|mp4)$/i
 const HASHY = /^([0-9a-f]{24,})(?:_(\d+))?$/i
-const run = (cwd, ...a) => execFileSync('git', [...BOT, ...a], { cwd, stdio: 'inherit' })
-const out = (cwd, ...a) => execFileSync('git', [...BOT, ...a], { cwd, encoding: 'utf8', maxBuffer: 1 << 28 })
 function* walk(dir, rel = '') {
   for (const d of fs.readdirSync(dir, { withFileTypes: true })) {
     const r = rel ? `${rel}/${d.name}` : d.name
     if (d.isDirectory()) yield* walk(path.join(dir, d.name), r)
     else yield r
   }
+}
+
+
+// width x height from the file header (png / jpg / webp), no packages needed
+function imageSize(file) {
+  const fd = fs.openSync(file, 'r')
+  try {
+    const b = Buffer.alloc(65536)
+    const n = fs.readSync(fd, b, 0, b.length, 0)
+    if (b.toString('latin1', 1, 4) === 'PNG') return [b.readUInt32BE(16), b.readUInt32BE(20)]
+    if (b.toString('latin1', 0, 4) === 'RIFF' && b.toString('latin1', 8, 12) === 'WEBP') {
+      const t = b.toString('latin1', 12, 16)
+      if (t === 'VP8X') return [1 + b.readUIntLE(24, 3), 1 + b.readUIntLE(27, 3)]
+      if (t === 'VP8L') { const v = b.readUInt32LE(21); return [(v & 0x3fff) + 1, ((v >> 14) & 0x3fff) + 1] }
+      if (t === 'VP8 ') return [b.readUInt16LE(26) & 0x3fff, b.readUInt16LE(28) & 0x3fff]
+    }
+    if (b[0] === 0xff && b[1] === 0xd8) {
+      let i = 2
+      while (i + 9 < n) {
+        if (b[i] !== 0xff) { i++; continue }
+        const m = b[i + 1]
+        if (m >= 0xc0 && m <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(m)) return [b.readUInt16BE(i + 7), b.readUInt16BE(i + 5)]
+        i += 2 + b.readUInt16BE(i + 2)
+      }
+    }
+  } catch {} finally { fs.closeSync(fd) }
+  return null
 }
 
 // ---------- versions + manifest items ----------
@@ -77,7 +179,7 @@ function makeItem(rel, size, repo, added) {
   const h = stem.match(HASHY)
   const item = {
     id: rel,
-    name: h ? `${date || 'file'} · ${h[1].slice(0, 4)}${h[2] ? '-' + h[2].slice(-3) : ''}` : stem.replace(/[_-]+/g, ' ').trim(),
+    name: h ? '' : stem.replace(/[_-]+/g, ' ').trim(),
     kind: VIDEO_FILE.test(file) ? 'video' : 'image',
     ext: file.split('.').pop().toLowerCase(),
     url: `https://${ORG}.github.io/${repo}/${rel.split('/').map(encodeURIComponent).join('/')}`,
@@ -96,29 +198,6 @@ const writeManifest = (dir, repo, items, extra = {}) => {
   fs.writeFileSync(path.join(dir, '.nojekyll'), '')
 }
 
-// ---------- repos ----------
-const remote = name => (MOCK ? `file://${MOCK}/${name}.git` : (TOKEN ? `https://x-access-token:${TOKEN}@github.com/${ORG}/${name}.git` : `https://github.com/${ORG}/${name}.git`))
-const gh = (...a) => execFileSync('gh', a, { encoding: 'utf8', env: TOKEN ? { ...process.env, GH_TOKEN: TOKEN } : process.env, stdio: ['ignore', 'pipe', 'pipe'] })
-function repoExists(name) {
-  if (MOCK) return fs.existsSync(path.join(MOCK, `${name}.git`))
-  try { gh('api', `repos/${ORG}/${name}`); return true } catch { return false }
-}
-function createRepo(name) {
-  if (!MOCK && !TOKEN && process.env.GITHUB_ACTIONS) throw new Error(`${name} is needed but the secret GALLERY_TOKEN is not set in this repo (Settings > Secrets and variables > Actions)`)
-  console.log(`creating repo ${ORG}/${name} ...`)
-  if (MOCK) {
-    const bare = path.join(MOCK, `${name}.git`)
-    execFileSync('git', ['init', '-q', '--bare', '-b', 'main', bare])
-    execFileSync('git', ['-C', bare, 'config', 'uploadpack.allowFilter', 'true'])
-    const seed = fs.mkdtempSync(path.join(os.tmpdir(), 'seed-'))
-    execFileSync('git', ['init', '-q', '-b', 'main', seed])
-    fs.writeFileSync(path.join(seed, 'README.md'), `# ${name}\n`)
-    run(seed, 'add', '.'); run(seed, 'commit', '-qm', 'init'); run(seed, 'push', '-q', bare, 'main')
-    return
-  }
-  gh('api', '-X', 'POST', `orgs/${ORG}/repos`, '-f', `name=${name}`, '-f', 'visibility=public', '-F', 'auto_init=true', '-f', `description=Launcher art for ${game}, part of ${hub} (made by the sync script)`)
-  try { gh('api', '-X', 'POST', `repos/${ORG}/${name}/pages`, '-f', 'source[branch]=main', '-f', 'source[path]=/') } catch (e) { console.log('  (Pages could not be switched on automatically: turn it on in Settings > Pages)') }
-}
 // a light clone: only the folder tree and the manifest, no pictures, so it is fast even for a 1 GB repo
 function lightClone(name) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), `part-${name}-`))
@@ -164,6 +243,34 @@ for (const s of sources) {
     upstream.push({ rel: `${s.to}/${rel}`, abs, size: fs.statSync(abs).size })
   }
 }
+
+// cloud_sg is full of the same art at several sizes: keep only the biggest size
+const rejected = new Set()
+{
+  const cloud = upstream.filter(f => f.rel.startsWith('cloud/') && !VIDEO_FILE.test(f.rel))
+  for (const f of cloud) f.dim = imageSize(f.abs)
+  const best = Math.max(0, ...cloud.map(f => (f.dim ? f.dim[0] * f.dim[1] : 0)))
+  for (const f of cloud) if (!f.dim || f.dim[0] * f.dim[1] < best) rejected.add(f.rel)
+  if (cloud.length) console.log(`cloud: keeping ${cloud.length - rejected.size} of ${cloud.length} (biggest size only)`)
+}
+// videos come in many copies of the same clip (same hash, different number after the _): keep the biggest copy
+{
+  const groups = new Map()
+  for (const f of upstream.filter(f => VIDEO_FILE.test(f.rel))) {
+    const m = path.basename(f.rel).match(/^([0-9a-f]{24,})_/i)
+    if (!m) continue
+    const k = path.dirname(f.rel) + '/' + m[1]
+    groups.set(k, [...(groups.get(k) || []), f])
+  }
+  let drop = 0
+  for (const list of groups.values()) {
+    list.sort((a, b) => b.size - a.size)
+    for (const f of list.slice(1)) { rejected.add(f.rel); drop++ }
+  }
+  if (drop) console.log(`videos: dropping ${drop} duplicate copies, keeping one per clip`)
+}
+for (let i = upstream.length - 1; i >= 0; i--) if (rejected.has(upstream[i].rel)) upstream.splice(i, 1)
+for (const rel of rejected) { try { fs.rmSync(path.join(root, rel)) } catch {} } // drop smaller copies already in this repo
 
 // ---------- 2. what do we already have? (this repo + every part) ----------
 const listLocal = (dir, rel = '', o = []) => {
@@ -228,3 +335,7 @@ const m = JSON.parse(fs.readFileSync(path.join(root, 'manifest.json'), 'utf8'))
 m.count = total
 fs.writeFileSync(path.join(root, 'manifest.json'), JSON.stringify(m) + '\n')
 console.log(`${hub}: ${hubItems.length} files here, ${parts.length} extra repo(s), ${total} files in total`)
+if (process.env.SYNC_AUTOPUSH) {
+  run(root, 'add', '-A')
+  try { execFileSync('git', [...BOT, 'diff', '--cached', '--quiet'], { cwd: root }) } catch { run(root, 'commit', '-qm', 'sync launcher art'); run(root, 'push', '-q', 'origin', 'HEAD') }
+}
