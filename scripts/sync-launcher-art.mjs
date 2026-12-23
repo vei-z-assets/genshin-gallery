@@ -162,7 +162,17 @@ function imageSize(file) {
 
 // ---------- versions + manifest items ----------
 let versions = []
-try { versions = JSON.parse(fs.readFileSync(path.join(root, 'versions.json'), 'utf8')) } catch { console.log('no versions.json yet: pictures will have no version') }
+// built-in version dates for Genshin (from 5.8 on they come from announcements, the older ones and 6.4-6.7 are the usual 6-week rhythm: fix any date in versions.json)
+const DEFAULT_VERSIONS = {
+  genshin: [['4.0', '2023-08-16'], ['4.1', '2023-09-27'], ['4.2', '2023-11-08'], ['4.3', '2023-12-20'], ['4.4', '2024-01-31'], ['4.5', '2024-03-13'], ['4.6', '2024-04-24'], ['4.7', '2024-06-05'], ['4.8', '2024-07-17'], ['5.0', '2024-08-28'], ['5.1', '2024-10-09'], ['5.2', '2024-11-20'], ['5.3', '2025-01-01'], ['5.4', '2025-02-12'], ['5.5', '2025-03-26'], ['5.6', '2025-05-07'], ['5.7', '2025-06-18'], ['5.8', '2025-07-30'], ['6.0', '2025-09-10'], ['6.1', '2025-10-22'], ['6.2', '2025-12-03'], ['6.3', '2026-01-14'], ['6.4', '2026-02-25'], ['6.5', '2026-04-08'], ['6.6', '2026-05-20'], ['6.7', '2026-07-01'], ['7.0', '2026-08-12'], ['7.1', '2026-09-23'], ['7.2', '2026-11-04'], ['7.3', '2026-12-16']],
+}
+try { versions = JSON.parse(fs.readFileSync(path.join(root, 'versions.json'), 'utf8')) } catch {
+  if (DEFAULT_VERSIONS[game]) {
+    versions = DEFAULT_VERSIONS[game].map(([v, from]) => ({ v, from }))
+    fs.writeFileSync(path.join(root, 'versions.json'), JSON.stringify(versions, null, 2) + '\n')
+    console.log('made versions.json with the known version dates (edit it any time)')
+  } else console.log('no versions.json yet: pictures will have no version')
+}
 const versionOf = (rel, date) => {
   const m = rel.match(/(?:^|\/)v?(\d{1,2}\.\d{1,2})(?:\/|$)/)
   if (m) return m[1]
@@ -205,7 +215,7 @@ function lightClone(name) {
   run(dir, 'read-tree', 'HEAD') // fill the index without downloading files, so a commit keeps everything already there
   let items = []
   try { items = JSON.parse(out(dir, 'show', 'HEAD:manifest.json')).items || [] } catch {}
-  return { name, dir, items, bytes: items.reduce((n, i) => n + i.size, 0) }
+  return { name, dir, items, oldItems: items.map(i => i), bytes: items.reduce((n, i) => n + i.size, 0) }
 }
 
 // add files to a checkout in chunks: copy, commit, push (so no single push is huge)
@@ -314,11 +324,22 @@ console.log(`new files: ${fresh.length - skipped}  ` + targets.map(t => `${t.nam
 // ---------- 4. write ----------
 const added = new Date().toISOString()
 for (const t of targets) {
-  if (!t.add.length) continue
-  addChunks(t.dir, t.add, t.name)
-  if (!t.hub) {
-    const items = [...t.items, ...t.add.map(f => makeItem(f.rel, f.size, t.name, added))]
-    writeManifest(t.dir, t.name, items)
+  if (t.add.length) addChunks(t.dir, t.add, t.name)
+  if (t.hub) continue
+  // extra repos: drop copies we no longer want, re-check versions, rewrite the list only if something changed
+  const gone = t.items.filter(i => rejected.has(i.id)).map(i => i.id)
+  if (gone.length) {
+    const list = path.join(os.tmpdir(), `gone-${process.pid}.txt`)
+    fs.writeFileSync(list, gone.join('\0'))
+    run(t.dir, 'rm', '-q', '--cached', '--ignore-unmatch', `--pathspec-from-file=${list}`, '--pathspec-file-nul')
+    console.log(`  ${t.name}: removed ${gone.length} unwanted copies`)
+  }
+  const keep = t.items.filter(i => !rejected.has(i.id)).map(i => ({ ...i, version: versionOf(i.id, i.date) }))
+  t.items = [...keep, ...t.add.map(f => makeItem(f.rel, f.size, t.name, added))]
+  t.add = []
+  const before = JSON.stringify(t.oldItems)
+  if (gone.length || before !== JSON.stringify(t.items)) {
+    writeManifest(t.dir, t.name, t.items)
     run(t.dir, 'add', 'manifest.json', '.nojekyll')
     run(t.dir, 'commit', '-qm', 'update manifest')
     run(t.dir, 'push', '-q', 'origin', 'HEAD')
@@ -329,7 +350,7 @@ fs.rmSync(tmp, { recursive: true, force: true })
 // the hub's own manifest: everything in this repo (including pictures you uploaded yourself) + the list of parts
 const hubItems = listLocal(root).map(f => makeItem(f.rel, f.size, hub, prevAdded[f.rel] || (hubFiles.some(x => x.rel === f.rel) ? undefined : added)))
 const parts = targets.filter(t => !t.hub).map(t => t.name)
-const total = hubItems.length + targets.filter(t => !t.hub).reduce((n, t) => n + t.items.length + t.add.length, 0)
+const total = hubItems.length + targets.filter(t => !t.hub).reduce((n, t) => n + t.items.length, 0)
 writeManifest(root, hub, hubItems, { parts })
 const m = JSON.parse(fs.readFileSync(path.join(root, 'manifest.json'), 'utf8'))
 m.count = total
