@@ -1,5 +1,6 @@
 // Runs inside the HUB gallery repo (genshin-gallery, zzz-gallery, ...), by the GitHub Action every day, or by hand:
-//   node scripts/sync-launcher-art.mjs [--repo zzz-gallery]
+//   node scripts/sync-launcher-art.mjs          (run in the hub folder)
+//   node scripts/sync-launcher-art.mjs --push   (same, then commits + pushes everything, your own pictures too)
 // It copies the launcher pictures AND videos of ONE game from UIGF-org/HoYoPlay-Launcher-Background:
 //   output/hoyoplay_global_pure/<game>_global/...        ->  launcher/...
 //   output/hoyoplay_global_text/<game>_global/video/...  ->  launcher/...  (videos sit next to the pictures, same date folders)
@@ -247,11 +248,15 @@ function addChunks(dir, files, label) {
 }
 
 // ---------- 1. fetch only the folders we need from upstream ----------
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'upstream-'))
-execFileSync('git', ['clone', '--depth', '1', '--filter=blob:none', '--sparse', UPSTREAM, tmp], { stdio: 'inherit' })
-run(tmp, 'sparse-checkout', 'set', ...sources.map(s => s.dir))
+// --local: do not look at the upstream at all, just re-read THIS folder (your own pictures too) and rebuild manifest.json. Used by  npm run assets.
+const LOCAL = argv.includes('--local')
+const tmp = LOCAL ? '' : fs.mkdtempSync(path.join(os.tmpdir(), 'upstream-'))
+if (!LOCAL) {
+  execFileSync('git', ['clone', '--depth', '1', '--filter=blob:none', '--sparse', UPSTREAM, tmp], { stdio: 'inherit' })
+  run(tmp, 'sparse-checkout', 'set', ...sources.map(s => s.dir))
+}
 const upstream = []
-for (const s of sources) {
+for (const s of LOCAL ? [] : sources) {
   const from = path.join(tmp, s.dir)
   if (!fs.existsSync(from)) { console.log(`upstream has no ${s.dir}, skipping`); continue }
   for (const rel of walk(from)) {
@@ -318,7 +323,7 @@ const norm = id => id.replace(/^video\//, 'launcher/').replace(/^cloud\//, 'misc
 const hubFiles = listLocal(root)
 const known = new Set(hubFiles.map(f => f.rel))
 const targets = [{ name: hub, dir: root, bytes: hubFiles.reduce((n, f) => n + f.size, 0), add: [], hub: true }]
-for (let n = 2; repoExists(partName(n)); n++) {
+for (let n = 2; !LOCAL && repoExists(partName(n)); n++) {
   const p = lightClone(partName(n))
   p.items.forEach(i => known.add(norm(i.id)))
   targets.push({ ...p, add: [] })
@@ -365,18 +370,19 @@ for (const t of targets) {
     run(t.dir, 'push', '-q', 'origin', 'HEAD')
   }
 }
-fs.rmSync(tmp, { recursive: true, force: true })
+if (tmp) fs.rmSync(tmp, { recursive: true, force: true })
 
 // the hub's own manifest: everything in this repo (including pictures you uploaded yourself) + the list of parts
 const hubItems = listLocal(root).map(f => makeItem(f.rel, f.size, hub, prevAdded[f.rel] || (hubFiles.some(x => x.rel === f.rel) ? undefined : added)))
-const parts = targets.filter(t => !t.hub).map(t => t.name)
-const total = hubItems.length + targets.filter(t => !t.hub).reduce((n, t) => n + t.items.length, 0)
+// in --local mode the extra repos are not opened: keep the list of them and their count from the last full run
+const parts = LOCAL ? hubPrev.parts || [] : targets.filter(t => !t.hub).map(t => t.name)
+const total = hubItems.length + (LOCAL ? Math.max(0, (hubPrev.count || 0) - (hubPrev.items || []).length) : targets.filter(t => !t.hub).reduce((n, t) => n + t.items.length, 0))
 writeManifest(root, hub, hubItems, { parts })
 const m = JSON.parse(fs.readFileSync(path.join(root, 'manifest.json'), 'utf8'))
 m.count = total
 fs.writeFileSync(path.join(root, 'manifest.json'), JSON.stringify(m) + '\n')
 console.log(`${hub}: ${hubItems.length} files here, ${parts.length} extra repo(s), ${total} files in total`)
-if (process.env.SYNC_AUTOPUSH) {
+if (process.env.SYNC_AUTOPUSH || argv.includes('--push')) {
   run(root, 'add', '-A')
   try { execFileSync('git', [...BOT, 'diff', '--cached', '--quiet'], { cwd: root }) } catch { run(root, 'commit', '-qm', 'sync launcher art'); run(root, 'push', '-q', 'origin', 'HEAD') }
 }
