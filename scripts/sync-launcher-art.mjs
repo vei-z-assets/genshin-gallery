@@ -189,7 +189,7 @@ const versionOf = (rel, date) => {
   for (const x of [...versions].sort((a, b) => String(a.from).localeCompare(String(b.from)))) if (early(x.from) <= date) found = x.v
   return found
 }
-function makeItem(rel, size, repo, added) {
+function makeItem(rel, size, repo, added, fp) {
   const file = path.basename(rel)
   const stem = file.replace(/\.[^.]+$/, '')
   const dm = rel.match(/(\d{4})\/(\d{2})\/(\d{2})(?:\/|$)/)
@@ -207,6 +207,7 @@ function makeItem(rel, size, repo, added) {
     group: rel.split('/')[0],
   }
   if (added) item.added = added
+  if (fp) item.fp = fp
   return item
 }
 const writeManifest = (dir, repo, items, extra = {}) => {
@@ -329,8 +330,60 @@ for (let n = 2; !LOCAL && repoExists(partName(n)); n++) {
   targets.push({ ...p, add: [] })
 }
 
+// ---------- 2b. the same clip uploaded again on another day (different file, so a different hash) ----------
+// For every video a small "fingerprint" is made with ffmpeg: its length + a tiny grey picture of 3 moments. Two videos with the same length and
+// almost the same pictures are the same clip: only the biggest copy is kept. Fingerprints are saved in manifest.json (field "fp"), so each video is only looked at once.
+// Needs ffmpeg (already on GitHub's machines; on Windows:  winget install ffmpeg ). Without it this step is skipped.
+const SIMILAR = Number(process.env.SIMILAR_BITS) || 18 // how many of the 192 picture bits may differ
+const fpSkipped = new Set(hubPrev.skipped || [])
+const haveFfmpeg = (() => { try { execFileSync('ffmpeg', ['-version'], { stdio: 'ignore' }); return true } catch { return false } })()
+function fingerprint(src) {
+  let dur = 0
+  try { execFileSync('ffmpeg', ['-hide_banner', '-i', src], { stdio: ['ignore', 'pipe', 'pipe'] }) } catch (e) {
+    const m = String(e.stderr || '').match(/Duration: (\d+):(\d+):([\d.]+)/)
+    if (m) dur = +m[1] * 3600 + +m[2] * 60 + +m[3]
+  }
+  if (!dur) return null
+  let hex = ''
+  for (const at of [0.25, 0.5, 0.75]) {
+    let px
+    try { px = execFileSync('ffmpeg', ['-v', 'error', '-ss', String(Math.max(0.2, dur * at)), '-i', src, '-frames:v', '1', '-vf', 'scale=9:8:flags=area,format=gray', '-f', 'rawvideo', '-'], { maxBuffer: 1 << 20, stdio: ['ignore', 'pipe', 'ignore'] }) } catch { return null }
+    if (px.length < 72) return null
+    let bits = 0n
+    for (let y = 0; y < 8; y++) for (let x = 0; x < 8; x++) bits = (bits << 1n) | (px[y * 9 + x] > px[y * 9 + x + 1] ? 1n : 0n)
+    hex += bits.toString(16).padStart(16, '0')
+  }
+  return `${dur.toFixed(1)}:${hex}`
+}
+const bitsOf = fp => BigInt('0x' + fp.split(':')[1])
+const popcount = n => { let c = 0; while (n) { c += Number(n & 1n); n >>= 1n } return c }
+const similar = (a, b) => Math.abs(parseFloat(a) - parseFloat(b)) <= 0.6 && popcount(bitsOf(a) ^ bitsOf(b)) <= SIMILAR
+const prevFp = Object.fromEntries((hubPrev.items || []).filter(i => i.fp).map(i => [norm(i.id), i.fp]))
+const fpOf = new Map() // rel -> fingerprint, for the hub's files
+if (!LOCAL) {
+  const cands = []
+  for (const f of hubFiles) if (VIDEO_FILE.test(f.rel)) cands.push({ id: f.rel, size: f.size, fp: prevFp[f.rel], src: path.join(root, f.rel) })
+  for (const t of targets) if (!t.hub) for (const i of t.items) if (i.kind === 'video') cands.push({ id: norm(i.id), size: i.size, fp: i.fp, src: i.url, part: t, item: i })
+  for (const f of upstream) if (VIDEO_FILE.test(f.rel) && !known.has(f.rel) && !fpSkipped.has(f.rel)) cands.push({ id: f.rel, size: f.size, fp: undefined, src: f.abs, up: f })
+  const need = cands.filter(c => !c.fp)
+  if (need.length && !haveFfmpeg) console.log(`ffmpeg not found: ${need.length} videos not compared (install it with  winget install ffmpeg  to remove look-alike videos)`)
+  else if (need.length) {
+    console.log(`looking at ${need.length} videos to find look-alikes ...`)
+    let n = 0
+    for (const c of need) { c.fp = fingerprint(c.src) || undefined; if (++n % 25 === 0) console.log(`  ${n}/${need.length}`) }
+  }
+  for (const c of cands) { if (c.fp) { if (c.item) c.item.fp = c.fp; if (c.up) c.up.fp = c.fp; fpOf.set(c.id, c.fp) } }
+  const kept = []
+  let dropped = 0
+  for (const c of cands.filter(c => c.fp).sort((a, b) => b.size - a.size || a.id.localeCompare(b.id))) {
+    if (kept.some(k => similar(k.fp, c.fp))) { rejected.add(c.id); fpSkipped.add(c.id); dropped++ } else kept.push(c)
+  }
+  if (dropped) console.log(`videos: ${dropped} look-alike copies of the same clip will not be kept`)
+}
+for (const rel of rejected) { try { fs.rmSync(path.join(root, rel)) } catch {} }
+
 // ---------- 3. place every new file, newest first, into the first repo that has room ----------
-const fresh = upstream.filter(f => !known.has(f.rel)).sort((a, b) => b.rel.localeCompare(a.rel))
+const fresh = upstream.filter(f => !known.has(f.rel) && !rejected.has(f.rel) && !fpSkipped.has(f.rel)).sort((a, b) => b.rel.localeCompare(a.rel))
 let skipped = 0
 for (const f of fresh) {
   if (f.size > MAX_FILE) { skipped++; console.log(`skipping ${f.rel}: over GitHub's 100 MB file limit`); continue }
@@ -360,7 +413,7 @@ for (const t of targets) {
     console.log(`  ${t.name}: removed ${gone.length} unwanted copies`)
   }
   const keep = t.items.filter(i => !gone.includes(i.id)).map(i => ({ ...i, group: norm(i.id).split('/')[0], name: HASHY.test(path.basename(i.id).replace(/\.[^.]+$/, '')) ? '' : i.name, version: versionOf(i.id, i.date) }))
-  t.items = [...keep, ...t.add.map(f => makeItem(f.rel, f.size, t.name, added))]
+  t.items = [...keep, ...t.add.map(f => makeItem(f.rel, f.size, t.name, added, f.fp))]
   t.add = []
   const before = JSON.stringify(t.oldItems)
   if (gone.length || before !== JSON.stringify(t.items)) {
@@ -373,11 +426,11 @@ for (const t of targets) {
 if (tmp) fs.rmSync(tmp, { recursive: true, force: true })
 
 // the hub's own manifest: everything in this repo (including pictures you uploaded yourself) + the list of parts
-const hubItems = listLocal(root).map(f => makeItem(f.rel, f.size, hub, prevAdded[f.rel] || (hubFiles.some(x => x.rel === f.rel) ? undefined : added)))
+const hubItems = listLocal(root).map(f => makeItem(f.rel, f.size, hub, prevAdded[f.rel] || (hubFiles.some(x => x.rel === f.rel) ? undefined : added), fpOf.get(f.rel) || prevFp[f.rel]))
 // in --local mode the extra repos are not opened: keep the list of them and their count from the last full run
 const parts = LOCAL ? hubPrev.parts || [] : targets.filter(t => !t.hub).map(t => t.name)
 const total = hubItems.length + (LOCAL ? Math.max(0, (hubPrev.count || 0) - (hubPrev.items || []).length) : targets.filter(t => !t.hub).reduce((n, t) => n + t.items.length, 0))
-writeManifest(root, hub, hubItems, { parts })
+writeManifest(root, hub, hubItems, { parts, skipped: [...fpSkipped].sort() })
 const m = JSON.parse(fs.readFileSync(path.join(root, 'manifest.json'), 'utf8'))
 m.count = total
 fs.writeFileSync(path.join(root, 'manifest.json'), JSON.stringify(m) + '\n')

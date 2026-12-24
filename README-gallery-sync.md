@@ -29,3 +29,8 @@ It creates <game>-gallery, copies the script + workflow in, fills it and pushes.
 ## Folder layout
 The hub can live anywhere, e.g. C:\Users\veizou\vei-z\public\content\genshin\gallery  (the repo name is read from its GitHub address).
 Put your own pictures in misc/ : the launcher "cloud" art is saved there too. launcher/ and video/ are filled by the script.
+
+## Look-alike videos
+The same clip is sometimes uploaded again on another day (different file, so a different hash). The script compares videos with ffmpeg and keeps only the biggest copy.
+ffmpeg is already on GitHub's machines. On your PC:  winget install ffmpeg   (then open a new cmd window). Without ffmpeg this check is skipped.
+If it ever removes two clips that are really different, raise the number:  set SIMILAR_BITS=10   (lower = stricter, default 18).
