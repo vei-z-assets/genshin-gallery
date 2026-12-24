@@ -2,8 +2,8 @@
 //   node scripts/sync-launcher-art.mjs [--repo zzz-gallery]
 // It copies the launcher pictures AND videos of ONE game from UIGF-org/HoYoPlay-Launcher-Background:
 //   output/hoyoplay_global_pure/<game>_global/...        ->  launcher/...
-//   output/hoyoplay_global_text/<game>_global/video/...  ->  video/...
-//   output/cloud_sg/...  (Genshin only)                  ->  cloud/...
+//   output/hoyoplay_global_text/<game>_global/video/...  ->  launcher/...  (videos sit next to the pictures, same date folders)
+//   output/cloud_sg/...  (Genshin only)                  ->  misc/...   (same folder you put your own pictures in)
 // A repo can only publish ~1 GB, so when this repo is full the script creates the next one by itself
 // (genshin-gallery2, genshin-gallery3, ...), turns on its Pages, and fills it. The hub's manifest.json lists them under "parts".
 // Files already copied are never touched or deleted. Your own uploads in the hub repo are kept and listed too.
@@ -101,8 +101,11 @@ if (GAMEARG) {
   if (!GAMES[GAMEARG]) { console.log(`unknown game "${GAMEARG}". Use one of: ${Object.keys(GAMES).join(', ')}, or all`); process.exit(1) }
   // make (or find) <game>-gallery next to where we are, with the script + workflow inside, then work in it
   const name = `${GAMEARG}-gallery`
+  // inside your site's public/content/<game>/ layout the folder is  content/<game>/gallery ; elsewhere it is ./<game>-gallery
+  let content = ''
+  for (let d = process.cwd(); path.dirname(d) !== d; d = path.dirname(d)) if (path.basename(d) === 'content') { content = d; break }
   const base = /-gallery\d*$/.test(path.basename(process.cwd())) ? path.dirname(process.cwd()) : process.cwd()
-  const dir = path.join(base, name)
+  const dir = content ? path.join(content, GAMEARG, 'gallery') : path.join(base, name)
   if (!repoExists(name)) createRepo(name)
   if (!fs.existsSync(dir)) execFileSync('git', ['clone', '-q', remote(name), dir], { stdio: 'inherit' })
   fs.mkdirSync(path.join(dir, 'scripts'), { recursive: true })
@@ -113,14 +116,16 @@ if (GAMEARG) {
   process.env.SYNC_AUTOPUSH = '1'
 }
 const root = process.cwd()
-const hub = (process.env.GITHUB_REPOSITORY || '').split('/')[1] || path.basename(root)
+const remoteName = () => { try { return execFileSync('git', ['remote', 'get-url', 'origin'], { cwd: root, encoding: 'utf8' }).trim().replace(/\/+$/, '').replace(/\.git$/, '').split(/[\/:]/).pop() } catch { return '' } }
+// the folder can be called anything (public/content/genshin/gallery): the repo name comes from the GitHub address
+const hub = (process.env.GITHUB_REPOSITORY || '').split('/')[1] || remoteName() || path.basename(root)
 const game = hub.replace(/-gallery\d*$/, '')
 const cfg = GAMES[game]
 if (!cfg || /\d$/.test(hub)) { console.log(`"${hub}" is not a hub gallery repo I know. Expected one of: ${Object.keys(GAMES).map(g => g + '-gallery').join(', ')}`); process.exit(1) }
 const partName = n => `${hub}${n}` // n = 2, 3, ...
 
-const sources = [{ dir: `output/hoyoplay_global_pure/${cfg.biz}_global`, to: 'launcher' }, { dir: `output/hoyoplay_global_text/${cfg.biz}_global/video`, to: 'video' }]
-if (cfg.cloud) sources.push({ dir: 'output/cloud_sg', to: 'cloud' })
+const sources = [{ dir: `output/hoyoplay_global_pure/${cfg.biz}_global`, to: 'launcher' }, { dir: `output/hoyoplay_global_text/${cfg.biz}_global/video`, to: 'launcher' }]
+if (cfg.cloud) sources.push({ dir: 'output/cloud_sg', to: 'misc', src: 'cloud' })
 
 const MEDIA_FILE = /\.(webp|png|jpe?g|gif|avif|webm|mp4)$/i
 const VIDEO_FILE = /\.(webm|mp4)$/i
@@ -173,7 +178,7 @@ try { versions = JSON.parse(fs.readFileSync(path.join(root, 'versions.json'), 'u
     console.log('made versions.json with the known version dates (edit it any time)')
   } else console.log('no versions.json yet: pictures will have no version')
 }
-const PRELOAD_DAYS = 5 // launcher art goes up a few days before a version: a version starts (from - 5 days)
+const PRELOAD_DAYS = 15 // launcher art goes up days before a version: a version starts (from - 15 days)
 const early = d => { const t = new Date(String(d) + 'T00:00:00Z'); t.setUTCDate(t.getUTCDate() - PRELOAD_DAYS); return t.toISOString().slice(0, 10) }
 const versionOf = (rel, date) => {
   const m = rel.match(/(?:^|\/)v?(\d{1,2}\.\d{1,2})(?:\/|$)/)
@@ -252,14 +257,14 @@ for (const s of sources) {
   for (const rel of walk(from)) {
     if (!MEDIA_FILE.test(rel)) continue
     const abs = path.join(from, rel)
-    upstream.push({ rel: `${s.to}/${rel}`, abs, size: fs.statSync(abs).size })
+    upstream.push({ rel: `${s.to}/${rel}`, abs, size: fs.statSync(abs).size, src: s.src })
   }
 }
 
 // cloud_sg is full of the same art at several sizes: keep only the biggest size
 const rejected = new Set()
 {
-  const cloud = upstream.filter(f => f.rel.startsWith('cloud/') && !VIDEO_FILE.test(f.rel))
+  const cloud = upstream.filter(f => f.src === 'cloud' && !VIDEO_FILE.test(f.rel))
   for (const f of cloud) f.dim = imageSize(f.abs)
   const best = Math.max(0, ...cloud.map(f => (f.dim ? f.dim[0] * f.dim[1] : 0)))
   for (const f of cloud) if (!f.dim || f.dim[0] * f.dim[1] < best) rejected.add(f.rel)
@@ -297,12 +302,25 @@ const listLocal = (dir, rel = '', o = []) => {
 let hubPrev = {}
 try { hubPrev = JSON.parse(fs.readFileSync(path.join(root, 'manifest.json'), 'utf8')) } catch {}
 const prevAdded = Object.fromEntries((hubPrev.items || []).filter(i => i.added).map(i => [i.id, i.added]))
+// older runs used cloud/ and video/ : everything lives in launcher/ and misc/ now
+for (const [from, into] of [['cloud', 'misc'], ['video', 'launcher']]) {
+  if (!fs.existsSync(path.join(root, from))) continue
+  for (const rel of [...walk(path.join(root, from))]) {
+    const a = path.join(root, from, rel), b = path.join(root, into, rel)
+    if (fs.existsSync(b)) { fs.rmSync(a); continue }
+    fs.mkdirSync(path.dirname(b), { recursive: true }); fs.renameSync(a, b)
+  }
+  fs.rmSync(path.join(root, from), { recursive: true, force: true })
+  console.log(`moved ${from}/ into ${into}/`)
+}
+for (const rel of rejected) { try { fs.rmSync(path.join(root, rel)) } catch {} } // unwanted copies that just arrived from video/ or cloud/
+const norm = id => id.replace(/^video\//, 'launcher/').replace(/^cloud\//, 'misc/') // old paths still used in the extra repos
 const hubFiles = listLocal(root)
 const known = new Set(hubFiles.map(f => f.rel))
 const targets = [{ name: hub, dir: root, bytes: hubFiles.reduce((n, f) => n + f.size, 0), add: [], hub: true }]
 for (let n = 2; repoExists(partName(n)); n++) {
   const p = lightClone(partName(n))
-  p.items.forEach(i => known.add(i.id))
+  p.items.forEach(i => known.add(norm(i.id)))
   targets.push({ ...p, add: [] })
 }
 
@@ -329,14 +347,14 @@ for (const t of targets) {
   if (t.add.length) addChunks(t.dir, t.add, t.name)
   if (t.hub) continue
   // extra repos: drop copies we no longer want, re-check versions, rewrite the list only if something changed
-  const gone = t.items.filter(i => rejected.has(i.id)).map(i => i.id)
+  const gone = t.items.filter(i => rejected.has(norm(i.id))).map(i => i.id)
   if (gone.length) {
     const list = path.join(os.tmpdir(), `gone-${process.pid}.txt`)
     fs.writeFileSync(list, gone.join('\0'))
     run(t.dir, 'rm', '-q', '--cached', '--ignore-unmatch', `--pathspec-from-file=${list}`, '--pathspec-file-nul')
     console.log(`  ${t.name}: removed ${gone.length} unwanted copies`)
   }
-  const keep = t.items.filter(i => !rejected.has(i.id)).map(i => ({ ...i, version: versionOf(i.id, i.date) }))
+  const keep = t.items.filter(i => !gone.includes(i.id)).map(i => ({ ...i, group: norm(i.id).split('/')[0], name: HASHY.test(path.basename(i.id).replace(/\.[^.]+$/, '')) ? '' : i.name, version: versionOf(i.id, i.date) }))
   t.items = [...keep, ...t.add.map(f => makeItem(f.rel, f.size, t.name, added))]
   t.add = []
   const before = JSON.stringify(t.oldItems)
