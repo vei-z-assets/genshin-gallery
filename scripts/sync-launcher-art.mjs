@@ -90,9 +90,9 @@ jobs:
 `
 const GAMEARG = flag('--game')
 const SELF = new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')
-if (GAMEARG === 'all') {
-  // run every game one after another: node scripts/sync-launcher-art.mjs --game all
-  for (const id of Object.keys(GAMES)) {
+if (GAMEARG === 'all' || GAMEARG.includes(',')) {
+  // several games one after another:  --game all   or   --game zzz,hsr,petit-planet
+  for (const id of GAMEARG === 'all' ? Object.keys(GAMES) : GAMEARG.split(',').map(x => x.trim()).filter(Boolean)) {
     console.log(`\n===== ${id} =====`)
     try { execFileSync(process.execPath, [SELF, '--game', id], { stdio: 'inherit' }) } catch { console.log(`${id} failed, going on with the next one`) }
   }
